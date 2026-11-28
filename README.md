@@ -13,6 +13,8 @@ The default backend is a native Linux PTY. Serial and tmux are explicit alternat
 go build -o tterminal ./cmd/tterminal
 ```
 
+A release binary is also checked in at `./tterminal`.
+
 ## MCP client setup
 
 Point your MCP client at the binary with the `mcp` subcommand:
@@ -38,7 +40,8 @@ If the daemon is not already running, `tterminal mcp` starts it detached. Daemon
 | `term_write` | Write bytes with `utf8`, `base64`, or `hex` encoding |
 | `term_read` | Read from a byte cursor as `raw`, `text`, `hex`, `screen`, or `both` |
 | `term_wait` | Wait for `data`, `exit`, `regex`, `quiet`, or a command marker |
-| `term_exec` | Run a shell command inside a session and capture its exit code |
+| `term_exec` | Run a command, commands array, or raw script inside a session |
+| `term_history` | Read recent commands run in a session |
 | `term_screen` | Read the rendered VT screen |
 | `term_signal` | Send a signal; serial supports `BRK` |
 | `term_control` | Backend/session control actions such as DTR/RTS or ring clear |
@@ -49,6 +52,54 @@ If the daemon is not already running, `tterminal mcp` starts it detached. Daemon
 | `term_devices` | List serial devices |
 
 Sessions are explicit: callers keep `session_id` and byte cursors. The daemon does not maintain per-client cursors.
+
+## Session reuse
+
+`term_open` accepts `name` and `reuse`. With `reuse: true`, an existing live session with that name is returned instead of creating a new one; without it, a duplicate name is an error. Names are scoped by local UID, validated as `A-Z a-z 0-9 - _ .` up to 64 characters, shown in `term_info`/`term_list`, and released on close or TTL reaping. Names are in-memory and do not survive a daemon restart.
+
+```json
+{
+  "name": "build",
+  "reuse": true,
+  "backend": "pty",
+  "pty": { "shell": "/bin/bash" }
+}
+```
+
+## Multi-line commands
+
+`term_exec` keeps `command` for single-line use and adds `commands` and `script` for multi-step work. `commands` entries are joined with newlines; `script` is sent verbatim. Both are wrapped by the same OSC 133 markers, and the exit status is the last command's status. No additional shell quoting is applied.
+
+```json
+{
+  "session_id": "cf9312...",
+  "commands": [
+    "printf 'line1\\n'",
+    "printf 'line2\\n'"
+  ]
+}
+```
+
+```json
+{
+  "session_id": "cf9312...",
+  "script": "echo 'line1'\necho 'line2'"
+}
+```
+
+## Command history
+
+The daemon records raw commands from `term_exec` and lines sent with `term_write enter=true`, newest first, bounded by `limits.history_max_entries`. Each entry includes `source`, `command`, `at`, `range_start_cursor`, `next_cursor`, exit status, and timeout. `term_history` accepts `limit`, `offset`, and `since_cursor`; cursors remain explicit. `term_control` with `action: "clear_history"` clears the current session's history. Commands are stored verbatim and may contain secrets; they are not written to daemon logs. Set `history_max_entries` to `0` to disable history.
+
+## Output windows
+
+`term_read`, `term_wait`, and `term_exec` return a tail window by default: at most `response_max_bytes` and `response_max_lines` from the end of the requested byte range. Use `mode: "tail"`, `"delta"`, or `"all"` to choose the window explicitly:
+
+- `tail`: bottom of the range; honors `max_bytes`, `max_lines`, and the session `output_policy`.
+- `delta`: only new output since `cursor`; uncapped except by ring retention.
+- `all`: all retained output in the range; uncapped except by ring retention.
+
+Results include `range_start_cursor`, `cursor`, `next_cursor`, `base_cursor`, `available_bytes`, `skipped_bytes`, `ring_dropped_bytes`, `truncated`, and `truncation_reason`. Use `next_cursor` for normal catch-up reads, `range_start_cursor` to re-read the full uncapped source range, and `mode: "all"` when full retained output is required. `term_open` accepts `output_policy` with `mode`, `max_bytes`, and `max_lines`; per-call caps apply only to `tail`. `term_screen` is capped by `max_screen_chars`.
 
 ## Backends
 
@@ -120,12 +171,18 @@ Config is loaded from `TTERMINAL_CONFIG`, then `$XDG_CONFIG_HOME/tterminal/confi
     "max_sessions": 64,
     "max_ring_bytes": 8388608,
     "max_chunk_bytes": 1048576,
+    "response_max_bytes": 65536,
+    "response_max_lines": 2000,
+    "max_screen_chars": 20000,
+    "max_cols": 400,
+    "max_rows": 200,
     "default_cols": 120,
     "default_rows": 36,
     "read_timeout_ms": 1000,
     "wait_timeout_ms": 30000,
     "session_ttl_ms": 3600000,
-    "quiet_poll_ms": 25
+    "quiet_poll_ms": 25,
+    "history_max_entries": 200
   },
   "security": {
     "default_role": "writer",
@@ -153,7 +210,7 @@ go vet ./...
 go test ./... -count=1
 ```
 
-Tests cover the ring buffer, PTY lifecycle and signals, tmux lifecycle and MCP flow, session waits, command markers, rendered screens, and the in-memory MCP tool surface.
+Tests cover the ring buffer and output windows, PTY lifecycle and signals, tmux lifecycle and MCP flow, session waits, command markers, multi-line exec, named reuse, command history, rendered screens and screen caps, and the in-memory MCP tool surface.
 
 ## Credits
 

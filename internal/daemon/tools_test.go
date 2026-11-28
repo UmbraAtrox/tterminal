@@ -41,8 +41,8 @@ func TestMCPToolFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 13 {
-		t.Fatalf("tools = %d, want 13", len(tools.Tools))
+	if len(tools.Tools) != 14 {
+		t.Fatalf("tools = %d, want 14", len(tools.Tools))
 	}
 
 	call := func(name string, args map[string]any) *mcp.CallToolResult {
@@ -169,6 +169,30 @@ func TestMCPOutputWindowModes(t *testing.T) {
 	if !strings.Contains(all.Data, "0123456789abcdefghijklmnopqrstuvwxyz") || !strings.Contains(all.Data, "ALL_OK") {
 		t.Fatalf("all result = %+v", all)
 	}
+
+	var commands execOut
+	decodeStructured(t, call("term_exec", map[string]any{
+		"session_id": opened.ID,
+		"commands":   []string{"printf 'CMD_ARRAY_OK\n'", "printf 'CMD_ARRAY_DONE\n'"},
+		"mode":       "delta",
+		"cursor":     tail.RangeStartCursor,
+		"timeout_ms": 3000,
+	}), &commands)
+	if !strings.Contains(commands.Data, "CMD_ARRAY_OK") || !strings.Contains(commands.Data, "CMD_ARRAY_DONE") {
+		t.Fatalf("commands result = %+v", commands)
+	}
+
+	var script execOut
+	decodeStructured(t, call("term_exec", map[string]any{
+		"session_id": opened.ID,
+		"script":     "printf 'SCRIPT_MCP_OK\n'\nprintf 'SCRIPT_MCP_DONE\n'",
+		"mode":       "delta",
+		"cursor":     tail.RangeStartCursor,
+		"timeout_ms": 3000,
+	}), &script)
+	if !strings.Contains(script.Data, "SCRIPT_MCP_OK") || !strings.Contains(script.Data, "SCRIPT_MCP_DONE") {
+		t.Fatalf("script result = %+v", script)
+	}
 	call("term_close", map[string]any{"session_id": opened.ID})
 }
 
@@ -223,6 +247,82 @@ func TestMCPScreenCap(t *testing.T) {
 		t.Fatal("expected truncated screen")
 	}
 	call("term_close", map[string]any{"session_id": opened.ID})
+}
+
+func TestMCPNamedSessionAndHistory(t *testing.T) {
+	cfg := config.Default()
+	cfg.Security.DefaultRole = "owner"
+	manager := session.NewManager(cfg)
+	defer manager.Shutdown()
+	server := NewServer(cfg, manager)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.mcp.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "named-session-test-client", Version: "1"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSession.Close()
+
+	call := func(name string, args map[string]any) *mcp.CallToolResult {
+		t.Helper()
+		result, err := clientSession.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if result.IsError {
+			t.Fatalf("%s: %s", name, errorText(result))
+		}
+		return result
+	}
+
+	var first openOut
+	decodeStructured(t, call("term_open", map[string]any{
+		"name":    "agent",
+		"backend": "pty",
+		"pty":     map[string]any{"argv": []string{"/bin/sh", "-i"}},
+	}), &first)
+	var second openOut
+	decodeStructured(t, call("term_open", map[string]any{
+		"name":    "agent",
+		"reuse":   true,
+		"backend": "pty",
+		"pty":     map[string]any{"argv": []string{"/bin/sh", "-c", "sleep 5"}},
+	}), &second)
+	if first.ID != second.ID || second.Info.Name != "agent" {
+		t.Fatalf("named reuse = %+v, want %s", second, first.ID)
+	}
+
+	call("term_exec", map[string]any{
+		"session_id": first.ID,
+		"command":    "printf 'HIST_EXEC_OK'",
+		"timeout_ms": 3000,
+	})
+	call("term_write", map[string]any{"session_id": first.ID, "data": "HIST_WRITE_OK", "enter": true})
+
+	var history historyOut
+	decodeStructured(t, call("term_history", map[string]any{"session_id": first.ID, "limit": 10}), &history)
+	if len(history.Entries) < 2 {
+		t.Fatalf("history entries = %+v", history.Entries)
+	}
+	if history.Entries[0].Command != "HIST_WRITE_OK" || !strings.Contains(history.Entries[1].Command, "HIST_EXEC_OK") {
+		t.Fatalf("history = %+v", history.Entries)
+	}
+
+	call("term_control", map[string]any{"session_id": first.ID, "action": "clear_history"})
+	var cleared historyOut
+	decodeStructured(t, call("term_history", map[string]any{"session_id": first.ID}), &cleared)
+	if len(cleared.Entries) != 0 {
+		t.Fatalf("cleared history = %+v", cleared.Entries)
+	}
+	call("term_close", map[string]any{"session_id": first.ID})
 }
 
 func decodeStructured(t *testing.T, result *mcp.CallToolResult, out any) {

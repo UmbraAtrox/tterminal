@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -25,6 +26,8 @@ type openIn struct {
 	Tmux         openTmuxIn        `json:"tmux,omitempty" jsonschema:"tmux backend options"`
 	Cols         int               `json:"cols,omitempty" jsonschema:"terminal columns"`
 	Rows         int               `json:"rows,omitempty" jsonschema:"terminal rows"`
+	Name         string            `json:"name,omitempty" jsonschema:"stable session name for reuse"`
+	Reuse        bool              `json:"reuse,omitempty" jsonschema:"return an existing live session with this name"`
 	OutputPolicy openOutputPolicy  `json:"output_policy,omitempty" jsonschema:"default output window for this session"`
 }
 
@@ -151,15 +154,17 @@ type waitOut struct {
 }
 
 type execIn struct {
-	SessionID string `json:"session_id" jsonschema:"session identifier"`
-	Command   string `json:"command" jsonschema:"shell command to execute in the session"`
-	Cursor    int64  `json:"cursor,omitempty" jsonschema:"byte cursor for delta output"`
-	Mode      string `json:"mode,omitempty" jsonschema:"tail, delta, or all"`
-	TimeoutMS int    `json:"timeout_ms,omitempty" jsonschema:"timeout in milliseconds"`
-	MaxBytes  int    `json:"max_bytes,omitempty" jsonschema:"maximum bytes for tail output"`
-	MaxLines  int    `json:"max_lines,omitempty" jsonschema:"maximum lines for tail output"`
-	Format    string `json:"format,omitempty" jsonschema:"raw, text, hex, screen, or both"`
-	Encoding  string `json:"encoding,omitempty" jsonschema:"utf8, base64, or hex"`
+	SessionID string   `json:"session_id" jsonschema:"session identifier"`
+	Command   string   `json:"command,omitempty" jsonschema:"single-line shell command"`
+	Commands  []string `json:"commands,omitempty" jsonschema:"shell lines to execute in order"`
+	Script    string   `json:"script,omitempty" jsonschema:"raw multi-line shell script"`
+	Cursor    int64    `json:"cursor,omitempty" jsonschema:"byte cursor for delta output"`
+	Mode      string   `json:"mode,omitempty" jsonschema:"tail, delta, or all"`
+	TimeoutMS int      `json:"timeout_ms,omitempty" jsonschema:"timeout in milliseconds"`
+	MaxBytes  int      `json:"max_bytes,omitempty" jsonschema:"maximum bytes for tail output"`
+	MaxLines  int      `json:"max_lines,omitempty" jsonschema:"maximum lines for tail output"`
+	Format    string   `json:"format,omitempty" jsonschema:"raw, text, hex, screen, or both"`
+	Encoding  string   `json:"encoding,omitempty" jsonschema:"utf8, base64, or hex"`
 }
 
 type execOut struct {
@@ -177,6 +182,18 @@ type screenOut struct {
 	SessionID string          `json:"session_id"`
 	Info      session.Info    `json:"info"`
 	Screen    screen.Snapshot `json:"screen"`
+}
+
+type historyIn struct {
+	SessionID   string `json:"session_id" jsonschema:"session identifier"`
+	Limit       int    `json:"limit,omitempty" jsonschema:"maximum entries to return"`
+	Offset      int    `json:"offset,omitempty" jsonschema:"skip this many entries"`
+	SinceCursor int64  `json:"since_cursor,omitempty" jsonschema:"only entries ending after this cursor"`
+}
+
+type historyOut struct {
+	SessionID string                 `json:"session_id"`
+	Entries   []session.HistoryEntry `json:"entries"`
 }
 
 type signalIn struct {
@@ -237,6 +254,7 @@ func newMCPServer(s *Server) *mcp.Server {
 	mcp.AddTool(server, &mcp.Tool{Name: "term_close", Description: "Close and remove a session"}, s.termClose)
 	mcp.AddTool(server, &mcp.Tool{Name: "term_list", Description: "List sessions"}, s.termList)
 	mcp.AddTool(server, &mcp.Tool{Name: "term_info", Description: "Describe a session"}, s.termInfo)
+	mcp.AddTool(server, &mcp.Tool{Name: "term_history", Description: "Read recent commands run in a session"}, s.termHistory)
 	mcp.AddTool(server, &mcp.Tool{Name: "term_devices", Description: "List available serial devices"}, s.termDevices)
 	return server
 }
@@ -259,6 +277,14 @@ func (s *Server) requireRole(req *mcp.CallToolRequest, role types.Role) (types.I
 	return identity, nil
 }
 
+func (s *Server) authorizeSession(identity types.Identity, target *session.Session) error {
+	owner, ok := asIntValue(target.Meta("owner_uid"))
+	if ok && owner != identity.UID && identity.UID != 0 && s.cfg.RoleFor(identity.UID).Rank() < types.RoleController.Rank() {
+		return fmt.Errorf("permission_denied: session %s belongs to another user", target.ID())
+	}
+	return nil
+}
+
 func (s *Server) requireSession(req *mcp.CallToolRequest, id string, role types.Role) (*session.Session, types.Identity, error) {
 	identity, err := s.requireRole(req, role)
 	if err != nil {
@@ -268,9 +294,8 @@ func (s *Server) requireSession(req *mcp.CallToolRequest, id string, role types.
 	if err != nil {
 		return nil, identity, err
 	}
-	owner, ok := asIntValue(target.Meta("owner_uid"))
-	if ok && owner != identity.UID && identity.UID != 0 && s.cfg.RoleFor(identity.UID).Rank() < types.RoleController.Rank() {
-		return nil, identity, fmt.Errorf("permission_denied: session %s belongs to another user", id)
+	if err := s.authorizeSession(identity, target); err != nil {
+		return nil, identity, err
 	}
 	return target, identity, nil
 }
@@ -330,9 +355,12 @@ func (s *Server) termOpen(ctx context.Context, req *mcp.CallToolRequest, in open
 		remain = *in.Tmux.RemainOnExit
 	}
 	openReq := session.OpenRequest{
-		Backend: in.Backend,
-		Cols:    in.Cols,
-		Rows:    in.Rows,
+		Backend:  in.Backend,
+		Cols:     in.Cols,
+		Rows:     in.Rows,
+		Name:     in.Name,
+		Reuse:    in.Reuse,
+		OwnerUID: identity.UID,
 		OutputPolicy: session.OutputPolicy{
 			Mode:     in.OutputPolicy.Mode,
 			MaxBytes: in.OutputPolicy.MaxBytes,
@@ -357,6 +385,9 @@ func (s *Server) termOpen(ctx context.Context, req *mcp.CallToolRequest, in open
 	if err != nil {
 		return nil, openOut{}, err
 	}
+	if err := s.authorizeSession(identity, created); err != nil {
+		return nil, openOut{}, err
+	}
 	created.SetMeta("owner_uid", identity.UID)
 	info, err := created.Info(ctx)
 	if err != nil {
@@ -374,6 +405,8 @@ func (s *Server) termWrite(ctx context.Context, req *mcp.CallToolRequest, in wri
 	if err != nil {
 		return nil, writeOut{}, err
 	}
+	command := append([]byte(nil), data...)
+	_, start := target.Ring().Range()
 	if in.Enter {
 		data = append(data, '\r')
 	}
@@ -382,6 +415,15 @@ func (s *Server) termWrite(ctx context.Context, req *mcp.CallToolRequest, in wri
 		return nil, writeOut{}, err
 	}
 	_, cursor := target.Ring().Range()
+	if in.Enter && len(command) > 0 {
+		if cursor <= start {
+			waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			_ = target.Ring().Wait(waitCtx, start)
+			cancel()
+			_, cursor = target.Ring().Range()
+		}
+		target.RecordCommand("", "write", command, start, cursor, types.ExitStatus{}, false)
+	}
 	return nil, writeOut{SessionID: in.SessionID, BytesWritten: written, Cursor: cursor}, nil
 }
 
@@ -477,7 +519,11 @@ func (s *Server) termExec(ctx context.Context, req *mcp.CallToolRequest, in exec
 	if err != nil {
 		return nil, execOut{}, err
 	}
-	result, err := target.Exec(ctx, in.Command, in.TimeoutMS)
+	result, err := target.Exec(ctx, session.ExecRequest{
+		Command:  in.Command,
+		Commands: in.Commands,
+		Script:   in.Script,
+	}, in.TimeoutMS)
 	if err != nil {
 		return nil, execOut{}, err
 	}
@@ -581,6 +627,22 @@ func (s *Server) termInfo(ctx context.Context, req *mcp.CallToolRequest, in sess
 		return nil, infoOut{}, err
 	}
 	return nil, infoOut{Info: info}, nil
+}
+
+func (s *Server) termHistory(ctx context.Context, req *mcp.CallToolRequest, in historyIn) (*mcp.CallToolResult, historyOut, error) {
+	target, _, err := s.requireSession(req, in.SessionID, types.RoleReader)
+	if err != nil {
+		return nil, historyOut{}, err
+	}
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if max := s.cfg.Limits.HistoryMaxEntries; max > 0 && limit > max {
+		limit = max
+	}
+	entries := target.History(limit, in.Offset, in.SinceCursor)
+	return nil, historyOut{SessionID: in.SessionID, Entries: entries}, nil
 }
 
 func (s *Server) termDevices(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, devicesOut, error) {

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/uatx/tterminal/internal/backend"
 	"github.com/uatx/tterminal/internal/buffer"
@@ -50,6 +51,9 @@ type Session struct {
 	oscPending   []byte
 	markers      map[string]types.Marker
 	markerSignal chan struct{}
+	name         string
+	historyMu    sync.Mutex
+	history      []HistoryEntry
 
 	writeMu  sync.Mutex
 	doneCh   chan struct{}
@@ -58,6 +62,7 @@ type Session struct {
 
 type Info struct {
 	ID           string            `json:"id"`
+	Name         string            `json:"name,omitempty"`
 	Backend      types.BackendKind `json:"backend"`
 	State        string            `json:"state"`
 	PID          int               `json:"pid,omitempty"`
@@ -98,6 +103,24 @@ type ExecResult struct {
 	RangeStart int64            `json:"range_start"`
 	NextCursor int64            `json:"next_cursor"`
 	TimedOut   bool             `json:"timed_out"`
+}
+
+type ExecRequest struct {
+	Command  string
+	Commands []string
+	Script   string
+}
+
+type HistoryEntry struct {
+	ID              string           `json:"id"`
+	Source          string           `json:"source"`
+	Command         string           `json:"command"`
+	CommandEncoding string           `json:"command_encoding,omitempty"`
+	At              time.Time        `json:"at"`
+	RangeStart      int64            `json:"range_start_cursor"`
+	NextCursor      int64            `json:"next_cursor"`
+	Exit            types.ExitStatus `json:"exit,omitempty"`
+	TimedOut        bool             `json:"timed_out,omitempty"`
 }
 
 func newSession(id string, kind types.BackendKind, cfg *config.Config, b backend.ByteStreamBackend, cols, rows int, meta map[string]any) *Session {
@@ -187,6 +210,69 @@ func (s *Session) Window(requested int64, end int64, mode string, maxBytes int, 
 func (s *Session) Ring() *buffer.Ring     { return s.ring }
 func (s *Session) Screen() *screen.Screen { return s.screen }
 func (s *Session) Done() <-chan struct{}  { return s.doneCh }
+func (s *Session) Name() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.name
+}
+func (s *Session) SetName(name string) {
+	s.mu.Lock()
+	s.name = name
+	s.mu.Unlock()
+}
+func (s *Session) RecordCommand(id string, source string, data []byte, rangeStart int64, next int64, exit types.ExitStatus, timedOut bool) {
+	if s.cfg.Limits.HistoryMaxEntries <= 0 {
+		return
+	}
+	entry := HistoryEntry{
+		ID: id, Source: source, At: time.Now(),
+		RangeStart: rangeStart, NextCursor: next, Exit: exit, TimedOut: timedOut,
+	}
+	if utf8.Valid(data) {
+		entry.Command = string(data)
+	} else {
+		entry.Command = base64.StdEncoding.EncodeToString(data)
+		entry.CommandEncoding = "base64"
+	}
+	if entry.ID == "" {
+		entry.ID = randomID(8)
+	}
+	s.historyMu.Lock()
+	s.history = append(s.history, entry)
+	if max := s.cfg.Limits.HistoryMaxEntries; max > 0 && len(s.history) > max {
+		copy(s.history, s.history[len(s.history)-max:])
+		s.history = s.history[:max]
+	}
+	s.historyMu.Unlock()
+}
+func (s *Session) History(limit int, offset int, sinceCursor int64) []HistoryEntry {
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	entries := make([]HistoryEntry, 0, len(s.history))
+	for i := len(s.history) - 1; i >= 0; i-- {
+		entry := s.history[i]
+		if sinceCursor > 0 && entry.NextCursor <= sinceCursor {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= len(entries) {
+		return []HistoryEntry{}
+	}
+	entries = entries[offset:]
+	if limit > 0 && len(entries) > limit {
+		entries = entries[:limit]
+	}
+	return entries
+}
+func (s *Session) ClearHistory() {
+	s.historyMu.Lock()
+	s.history = nil
+	s.historyMu.Unlock()
+}
 
 func (s *Session) Start(ctx context.Context) error {
 	if err := s.backend.Start(ctx); err != nil {
@@ -392,13 +478,18 @@ func decodeData(data []byte, encoding string) ([]byte, error) {
 	}
 }
 
-func (s *Session) Exec(ctx context.Context, command string, timeoutMS int) (ExecResult, error) {
-	if strings.ContainsAny(command, "\r\n") {
-		return ExecResult{}, fmt.Errorf("invalid_argument: command must be a single line")
+func (s *Session) Exec(ctx context.Context, req ExecRequest, timeoutMS int) (ExecResult, error) {
+	command, err := execRequestText(req)
+	if err != nil {
+		return ExecResult{}, err
 	}
 	id := randomID(8)
 	_, start := s.ring.Range()
-	line := fmt.Sprintf("printf '\\033]133;C;ttid=%s\\007'; %s; __tt_rc=$?; printf '\\033]133;D;%%d;ttid=%s\\007' \"$__tt_rc\"\r", id, command, id)
+	body := command
+	if !strings.HasSuffix(body, "\n") {
+		body += "\n"
+	}
+	line := fmt.Sprintf("printf '\\033]133;C;ttid=%s\\007'; ", id) + body + fmt.Sprintf("__tt_rc=$?; printf '\\033]133;D;%%d;ttid=%s\\007' \"$__tt_rc\"\r", id)
 	if _, err := s.Write([]byte(line)); err != nil {
 		return ExecResult{}, err
 	}
@@ -406,11 +497,48 @@ func (s *Session) Exec(ctx context.Context, command string, timeoutMS int) (Exec
 	result := ExecResult{ID: id, RangeStart: start, TimedOut: !ok}
 	if ok {
 		result.Exit = types.ExitStatus{Exited: true, Code: marker.Code}
-		result.NextCursor = marker.Cursor
+		if marker.Cursor > start {
+			result.NextCursor = marker.Cursor
+		} else {
+			_, result.NextCursor = s.ring.Range()
+		}
 	} else {
 		_, result.NextCursor = s.ring.Range()
 	}
+	s.RecordCommand(id, "exec", []byte(command), result.RangeStart, result.NextCursor, result.Exit, result.TimedOut)
 	return result, nil
+}
+
+func execRequestText(req ExecRequest) (string, error) {
+	count := 0
+	if req.Command != "" {
+		count++
+	}
+	if len(req.Commands) > 0 {
+		count++
+	}
+	if req.Script != "" {
+		count++
+	}
+	if count != 1 {
+		return "", fmt.Errorf("invalid_argument: exactly one of command, commands, or script is required")
+	}
+	var command string
+	switch {
+	case req.Command != "":
+		if strings.ContainsAny(req.Command, "\r\n") {
+			return "", fmt.Errorf("invalid_argument: command must be a single line; use script for multi-line commands")
+		}
+		command = req.Command
+	case len(req.Commands) > 0:
+		command = strings.Join(req.Commands, "\n")
+	default:
+		command = req.Script
+	}
+	if strings.ContainsRune(command, 0) {
+		return "", fmt.Errorf("invalid_argument: command must not contain NUL bytes")
+	}
+	return command, nil
 }
 
 func (s *Session) waitForMarker(ctx context.Context, id string, kind string, timeoutMS int) (types.Marker, bool) {
@@ -575,7 +703,7 @@ func (s *Session) Info(ctx context.Context) (Info, error) {
 	}
 	cols, rows := s.screenSize()
 	return Info{
-		ID: s.id, Backend: s.kind, State: status.State, PID: status.PID, Cwd: cwd,
+		ID: s.id, Name: s.Name(), Backend: s.kind, State: status.State, PID: status.PID, Cwd: cwd,
 		Cols: cols, Rows: rows, CreatedAt: s.createdAt, LastDataAt: last, Cursor: cursor,
 		Exit: status.Exit, Caps: status.Caps, OutputPolicy: s.OutputPolicy(), Meta: meta,
 	}, nil
@@ -611,6 +739,9 @@ func (s *Session) Control(ctx context.Context, action string, value map[string]a
 		return map[string]any{"ok": true}, nil
 	case "clear_screen":
 		s.screen.Write([]byte("\x1b[2J\x1b[H"))
+		return map[string]any{"ok": true}, nil
+	case "clear_history":
+		s.ClearHistory()
 		return map[string]any{"ok": true}, nil
 	case "set_ring_limit":
 		limit, ok := value["max_ring_bytes"].(float64)

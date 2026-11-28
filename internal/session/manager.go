@@ -21,6 +21,9 @@ type OpenRequest struct {
 	Tmux         TmuxOpen          `json:"tmux,omitempty"`
 	Cols         int               `json:"cols"`
 	Rows         int               `json:"rows"`
+	Name         string            `json:"name,omitempty"`
+	Reuse        bool              `json:"reuse,omitempty"`
+	OwnerUID     int               `json:"owner_uid,omitempty"`
 	OutputPolicy OutputPolicy      `json:"output_policy,omitempty"`
 }
 
@@ -63,13 +66,78 @@ type Manager struct {
 	cfg      *config.Config
 	mu       sync.RWMutex
 	sessions map[string]*Session
+	names    map[string]*Session
 	stopCh   chan struct{}
 }
 
 func NewManager(cfg *config.Config) *Manager {
-	m := &Manager{cfg: cfg, sessions: map[string]*Session{}, stopCh: make(chan struct{})}
+	m := &Manager{
+		cfg:      cfg,
+		sessions: map[string]*Session{},
+		names:    map[string]*Session{},
+		stopCh:   make(chan struct{}),
+	}
 	go m.reapLoop()
 	return m
+}
+
+func sessionNameKey(ownerUID int, name string) string {
+	return fmt.Sprintf("%d:%s", ownerUID, name)
+}
+
+func validSessionName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func ownerUIDOf(s *Session) int {
+	value, ok := s.Meta("owner_uid")
+	if !ok {
+		return 0
+	}
+	switch typed := value.(type) {
+	case int:
+		return typed
+	case int64:
+		return int(typed)
+	case float64:
+		return int(typed)
+	default:
+		return 0
+	}
+}
+
+func (m *Manager) Named(name string, ownerUID int) (*Session, bool) {
+	m.mu.RLock()
+	session, ok := m.names[sessionNameKey(ownerUID, name)]
+	m.mu.RUnlock()
+	return session, ok
+}
+
+func (m *Manager) unregisterName(s *Session) {
+	name := s.Name()
+	if name == "" {
+		return
+	}
+	key := sessionNameKey(ownerUIDOf(s), name)
+	m.mu.Lock()
+	if m.names[key] == s {
+		delete(m.names, key)
+	}
+	m.mu.Unlock()
+}
+
+func sessionLive(s *Session) bool {
+	status, err := s.Status(context.Background())
+	return err == nil && status.State != "exited" && status.State != "closed"
 }
 
 func (m *Manager) reapLoop() {
@@ -97,12 +165,30 @@ func (m *Manager) reap() {
 		if err != nil || (status.State == "exited" || status.State == "closed") && !status.EndedAt.IsZero() && now.Sub(status.EndedAt) > ttl {
 			session.Close()
 			delete(m.sessions, id)
+			if name := session.Name(); name != "" {
+				delete(m.names, sessionNameKey(ownerUIDOf(session), name))
+			}
 		}
 	}
 	m.mu.Unlock()
 }
 
 func (m *Manager) Open(ctx context.Context, req OpenRequest) (*Session, error) {
+	if req.Name != "" {
+		if !validSessionName(req.Name) {
+			return nil, fmt.Errorf("invalid_argument: invalid session name %q", req.Name)
+		}
+		if existing, ok := m.Named(req.Name, req.OwnerUID); ok {
+			if sessionLive(existing) {
+				if req.Reuse {
+					return existing, nil
+				}
+				return nil, fmt.Errorf("already_exists: session name %q is in use", req.Name)
+			}
+			m.unregisterName(existing)
+		}
+	}
+
 	m.mu.Lock()
 	if len(m.sessions) >= m.cfg.Limits.MaxSessions {
 		m.mu.Unlock()
@@ -129,7 +215,7 @@ func (m *Manager) Open(ctx context.Context, req OpenRequest) (*Session, error) {
 	}
 
 	var b backend.ByteStreamBackend
-	meta := map[string]any{}
+	meta := map[string]any{"owner_uid": req.OwnerUID}
 
 	switch req.Backend {
 	case types.BackendPTY:
@@ -197,11 +283,21 @@ func (m *Manager) Open(ctx context.Context, req OpenRequest) (*Session, error) {
 	}
 
 	s := newSession(randomID(12), req.Backend, m.cfg, b, req.Cols, req.Rows, meta)
+	s.SetName(req.Name)
 	s.SetOutputPolicy(req.OutputPolicy)
 	if err := s.Start(ctx); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
+	if req.Name != "" {
+		key := sessionNameKey(req.OwnerUID, req.Name)
+		if existing := m.names[key]; existing != nil {
+			m.mu.Unlock()
+			_ = s.Close()
+			return nil, fmt.Errorf("already_exists: session name %q is in use", req.Name)
+		}
+		m.names[key] = s
+	}
 	m.sessions[s.ID()] = s
 	m.mu.Unlock()
 	return s, nil
@@ -292,6 +388,7 @@ func (m *Manager) Close(id string) error {
 		return err
 	}
 	err = session.Close()
+	m.unregisterName(session)
 	m.mu.Lock()
 	delete(m.sessions, id)
 	m.mu.Unlock()
@@ -305,6 +402,7 @@ func (m *Manager) Shutdown() error {
 		sessions = append(sessions, session)
 	}
 	m.sessions = map[string]*Session{}
+	m.names = map[string]*Session{}
 	m.mu.Unlock()
 	close(m.stopCh)
 	for _, session := range sessions {

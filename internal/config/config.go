@@ -25,20 +25,21 @@ type DaemonConfig struct {
 }
 
 type LimitsConfig struct {
-	MaxSessions      int `json:"max_sessions"`
-	MaxRingBytes     int `json:"max_ring_bytes"`
-	MaxChunkBytes    int `json:"max_chunk_bytes"`
-	ResponseMaxBytes int `json:"response_max_bytes"`
-	ResponseMaxLines int `json:"response_max_lines"`
-	MaxScreenChars   int `json:"max_screen_chars"`
-	MaxCols          int `json:"max_cols"`
-	MaxRows          int `json:"max_rows"`
-	DefaultCols      int `json:"default_cols"`
-	DefaultRows      int `json:"default_rows"`
-	ReadTimeoutMS    int `json:"read_timeout_ms"`
-	WaitTimeoutMS    int `json:"wait_timeout_ms"`
-	SessionTTLMS     int `json:"session_ttl_ms"`
-	QuietPollMS      int `json:"quiet_poll_ms"`
+	MaxSessions       int `json:"max_sessions"`
+	MaxRingBytes      int `json:"max_ring_bytes"`
+	MaxChunkBytes     int `json:"max_chunk_bytes"`
+	ResponseMaxBytes  int `json:"response_max_bytes"`
+	ResponseMaxLines  int `json:"response_max_lines"`
+	MaxScreenChars    int `json:"max_screen_chars"`
+	MaxCols           int `json:"max_cols"`
+	MaxRows           int `json:"max_rows"`
+	DefaultCols       int `json:"default_cols"`
+	DefaultRows       int `json:"default_rows"`
+	ReadTimeoutMS     int `json:"read_timeout_ms"`
+	WaitTimeoutMS     int `json:"wait_timeout_ms"`
+	SessionTTLMS      int `json:"session_ttl_ms"`
+	QuietPollMS       int `json:"quiet_poll_ms"`
+	HistoryMaxEntries int `json:"history_max_entries"`
 }
 
 type SecurityConfig struct {
@@ -59,20 +60,21 @@ func Default() *Config {
 			LogLevel:   "info",
 		},
 		Limits: LimitsConfig{
-			MaxSessions:      64,
-			MaxRingBytes:     8 << 20,
-			MaxChunkBytes:    1 << 20,
-			ResponseMaxBytes: 64 << 10,
-			ResponseMaxLines: 2000,
-			MaxScreenChars:   20000,
-			MaxCols:          400,
-			MaxRows:          200,
-			DefaultCols:      120,
-			DefaultRows:      36,
-			ReadTimeoutMS:    1000,
-			WaitTimeoutMS:    30000,
-			SessionTTLMS:     3600000,
-			QuietPollMS:      25,
+			MaxSessions:       64,
+			MaxRingBytes:      8 << 20,
+			MaxChunkBytes:     1 << 20,
+			ResponseMaxBytes:  64 << 10,
+			ResponseMaxLines:  2000,
+			MaxScreenChars:    20000,
+			MaxCols:           400,
+			MaxRows:           200,
+			DefaultCols:       120,
+			DefaultRows:       36,
+			ReadTimeoutMS:     1000,
+			WaitTimeoutMS:     30000,
+			SessionTTLMS:      3600000,
+			QuietPollMS:       25,
+			HistoryMaxEntries: 200,
 		},
 		Security: SecurityConfig{
 			DefaultRole:           "writer",
@@ -171,6 +173,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Limits.MaxCols <= 0 || c.Limits.MaxRows <= 0 {
 		return fmt.Errorf("config: max_cols and max_rows must be positive")
+	}
+	if c.Limits.HistoryMaxEntries < 0 {
+		return fmt.Errorf("config: history_max_entries must not be negative")
 	}
 	if c.Limits.ResponseMaxBytes > c.Limits.MaxRingBytes {
 		c.Limits.ResponseMaxBytes = c.Limits.MaxRingBytes
